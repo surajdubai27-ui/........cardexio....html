@@ -1,0 +1,134 @@
+// =====================================================================================
+// CARDEXIO — PROPOSED Firestore rules for the shared Android + Website project.
+//
+// ⚠ DO NOT paste over your existing rules blindly. Your Android app's real collection /
+// field names were not available when this was written. Compare with your current rules,
+// merge the website-required parts, and test in the Firebase Emulator / Rules Playground.
+// Collection names come from src/lib/types.ts (COL). Admin = approved email, verified.
+// =====================================================================================
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isAdmin() {
+      return signedIn()
+        && request.auth.token.email == "surajdubai27@gmail.com"
+        && request.auth.token.email_verified == true;
+    }
+    function isOwner(uid) { return signedIn() && request.auth.uid == uid; }
+
+    function tierRank(t) { return t == 'ROYAL MEMBER' ? 2 : (t == 'SHADOW PRO' ? 1 : 0); }
+    function myDoc() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function myTier() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        ? ((myDoc().get('membershipExpiry', null) != null && myDoc().membershipExpiry < request.time.toMillis())
+            ? 0 : tierRank(myDoc().get('membership', 'FREE')))
+        : 0;
+    }
+    function courseData(courseId) { return get(/databases/$(database)/documents/courses/$(courseId)).data; }
+    function hasUnlock(courseId) {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid)/unlockedCourses/$(courseId));
+    }
+    function canAccess(courseId) {
+      return isAdmin() || hasUnlock(courseId) || myTier() >= tierRank(courseData(courseId).get('accessTier', 'FREE'));
+    }
+
+    // ---------- Users ----------
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      // New accounts can only be created as FREE with no privileged fields.
+      allow create: if isOwner(uid)
+        && request.resource.data.get('membership', 'FREE') == 'FREE'
+        && !('role' in request.resource.data);
+      allow update: if isAdmin()
+        || (isOwner(uid) && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['name', 'phone', 'photoURL', 'email', 'updatedAt']));
+      allow delete: if isAdmin();
+
+      match /progress/{courseId}     { allow read, write: if isOwner(uid) || isAdmin(); }
+      match /quizResults/{id}        { allow read, write: if isOwner(uid) || isAdmin(); }
+
+      match /notifications/{id} {
+        allow read: if isOwner(uid) || isAdmin();
+        allow update: if isOwner(uid) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+        allow create, delete: if isAdmin();
+      }
+
+      // Entitlements. Only admins (purchase verification) — or a VALID redeem transaction — may create.
+      match /unlockedCourses/{courseId} {
+        allow read: if isOwner(uid) || isAdmin();
+        allow write: if isAdmin();
+        allow create: if isOwner(uid)
+          && request.resource.data.source == 'redeem'
+          && redeemValid(courseId, request.resource.data.code);
+      }
+    }
+
+    function redeemValid(courseId, code) {
+      let path = /databases/$(database)/documents/redeemCodes/$(code);
+      let before = get(path).data;
+      let after = getAfter(path).data;
+      return before.active == true
+        && before.courseId == courseId
+        && (before.get('expiresAt', null) == null || before.expiresAt > request.time.toMillis())
+        && !(request.auth.uid in before.get('redeemedBy', []))
+        && before.usedCount < (before.singleUse == true ? 1 : before.maxUses)
+        && after.usedCount == before.usedCount + 1
+        && request.auth.uid in after.redeemedBy;
+    }
+
+    // ---------- Redeem codes ----------
+    match /redeemCodes/{code} {
+      allow get: if signedIn();            // must know the exact code; listing is admin-only
+      allow list: if isAdmin();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (signedIn()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usedCount', 'redeemedBy'])
+            && request.resource.data.usedCount == resource.data.usedCount + 1
+            && request.resource.data.redeemedBy.size() == resource.data.redeemedBy.size() + 1
+            && request.auth.uid in request.resource.data.redeemedBy
+            && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)/unlockedCourses/$(resource.data.courseId)));
+    }
+    match /redemptions/{id} {
+      allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
+      allow read: if isAdmin();
+    }
+
+    // ---------- Purchases ----------
+    match /purchases/{id} {
+      allow create: if signedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.type in ['course', 'membership']
+        && request.resource.data.transactionRef is string
+        && request.resource.data.transactionRef.size() >= 4
+        && request.resource.data.transactionRef.size() <= 120;
+      allow read: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid);
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------- Catalogue ----------
+    match /courses/{courseId} {
+      allow read: if true;                 // metadata only (title, thumbnail, price, tier)
+      allow write: if isAdmin();
+
+      match /lessons/{lessonId} {          // public lesson metadata
+        allow read: if true;
+        allow write: if isAdmin();
+      }
+      // PROTECTED: video URLs, notes, PDFs, quizzes
+      match /lessonContent/{lessonId} {
+        allow read: if signedIn() && (
+          canAccess(courseId)
+          || get(/databases/$(database)/documents/courses/$(courseId)/lessons/$(lessonId)).data.get('isPreview', false) == true
+        );
+        allow write: if isAdmin();
+      }
+    }
+    match /categories/{id}    { allow read: if true; allow write: if isAdmin(); }
+    match /announcements/{id} { allow read: if true; allow write: if isAdmin(); }
+    match /settings/{doc}     { allow read: if true; allow write: if isAdmin(); }
+  }
+}

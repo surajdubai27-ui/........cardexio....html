@@ -1,0 +1,30 @@
+// PROPOSED Firebase Storage rules — merge with your existing rules, do not weaken them.
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.email == "surajdubai27@gmail.com"
+        && request.auth.token.email_verified == true;
+    }
+    function isImage() { return request.resource.contentType.matches('image/(jpeg|png|webp)') && request.resource.size < 5 * 1024 * 1024; }
+    function isPdf()   { return request.resource.contentType == 'application/pdf' && request.resource.size < 25 * 1024 * 1024; }
+
+    // Student avatars
+    match /users/{uid}/avatar/{file} {
+      allow read: if true;
+      allow write: if request.auth != null && request.auth.uid == uid && isImage();
+      allow delete: if request.auth != null && request.auth.uid == uid;
+    }
+    // Public images (admin only uploads)
+    match /{folder}/{file} {
+      allow read: if true;
+      allow write: if isAdmin() && folder in ['thumbnails', 'banners', 'images', 'branding'] && isImage();
+    }
+    // PDFs (admin uploads; signed-in read)
+    match /resources/{allPaths=**} {
+      allow read: if request.auth != null;
+      allow write: if isAdmin() && isPdf();
+    }
+  }
+}
